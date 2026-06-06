@@ -1,6 +1,7 @@
 import cv2
+import numpy as np
 
-cap = cv2.VideoCapture(0)
+cap = cv2.VideoCapture(1)
 
 while True:
     ret, frame = cap.read()
@@ -8,42 +9,44 @@ while True:
     if not ret:
         break
 
-    h, w = frame.shape[:2]
+    # Grayscale
+    gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
 
-    center_x = w // 2
-    center_y = h // 2
+    # Blur
+    blur = cv2.GaussianBlur(gray, (5, 5), 0)
 
-    cv2.line(frame,
-             (w - 40, 0),
-             (w + 40, 0),
-             (255, 255, 255),
-             5)
+    # Edges
+    edges = cv2.Canny(blur, 50, 150)
 
-    cv2.line(frame,
-             (w - 40, h),
-             (w + 40, h),
-             (255, 255, 255),
-             5)
+    # Blank image same size as frame
+    line_image = np.zeros_like(frame)
+    output = cv2.addWeighted(frame, 0.8, line_image, 1, 1)
+    cv2.imshow("Lane Detection", output)
 
-    cv2.line(frame,
-             (h - 40, w),
-             (h + 40, w),
-             (255, 255, 255),
-             5)
-    
-    cv2.line(frame,
-             (center_x - 20, center_y),
-             (center_x + 20, center_y),
-             (255, 255, 255),
-             2)
+    # Hough Line Transform
+    lines = cv2.HoughLinesP(
+        edges,
+        1,
+        np.pi / 180,
+        threshold=50,
+        minLineLength=50,
+        maxLineGap=10
+    )
 
-    cv2.line(frame,
-             (center_x, center_y - 20),
-             (center_x, center_y + 20),
-             (255, 255, 255),
-             2)
+    # Draw only the detected lines
+    if lines is not None:
+        for line in lines:
+            x1, y1, x2, y2 = line[0]
 
-    cv2.imshow("Webcam", frame)
+            cv2.line(
+                line_image,
+                (x1, y1),
+                (x2, y2),
+                (255, 255, 255),
+                1
+            )
+
+    cv2.imshow("Detected Lines", line_image)
 
     if cv2.waitKey(1) & 0xFF == ord('q'):
         break
