@@ -1,0 +1,297 @@
+import cv2
+import numpy as np
+
+# =========================
+# Memory (temporal smoothing)
+# =========================
+left_fit = None
+right_fit = None
+
+
+# =========================
+# Contrast enhancement
+# =========================
+def enhance(gray):
+    clahe = cv2.createCLAHE(2.0, (8, 8))
+    return clahe.apply(gray)
+
+
+# =========================
+# Perspective transform
+# =========================
+def get_matrices(w, h):
+
+    src = np.float32([
+        [w * 0.45, h * 0.60],
+        [w * 0.55, h * 0.60],
+        [w * 0.95, h],
+        [w * 0.05, h]
+    ])
+
+    dst = np.float32([
+        [w * 0.2, 0],
+        [w * 0.8, 0],
+        [w * 0.8, h],
+        [w * 0.2, h]
+    ])
+
+    M = cv2.getPerspectiveTransform(src, dst)
+    Minv = cv2.getPerspectiveTransform(dst, src)
+
+    return M, Minv
+
+
+def warp(img, M, w, h):
+    return cv2.warpPerspective(img, M, (w, h))
+
+
+# =========================
+# CLEAN lane signal extraction (IMPORTANT FIX)
+# =========================
+def lane_binary(frame):
+
+    gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+    gray = enhance(gray)
+
+    blur = cv2.GaussianBlur(gray, (5, 5), 0)
+
+    # Sobel X gradient (key fix)
+    sobelx = cv2.Sobel(blur, cv2.CV_64F, 1, 0, ksize=3)
+    sobelx = np.absolute(sobelx)
+
+    if np.max(sobelx) > 0:
+        sobelx = np.uint8(255 * sobelx / np.max(sobelx))
+
+    _, binary = cv2.threshold(sobelx, 40, 255, cv2.THRESH_BINARY)
+
+    return binary
+
+
+# =========================
+# Sliding window lane search
+# =========================
+def find_lane_pixels(binary):
+
+    h, w = binary.shape
+
+    histogram = np.sum(binary[h//2:, :], axis=0)
+
+    mid = w // 2
+    left_base = np.argmax(histogram[:mid])
+    right_base = np.argmax(histogram[mid:]) + mid
+
+    nonzero = binary.nonzero()
+    ny = np.array(nonzero[0])
+    nx = np.array(nonzero[1])
+
+    nwindows = 9
+    margin = 90
+    minpix = 25
+
+    window_h = h // nwindows
+
+    left_current = left_base
+    right_current = right_base
+
+    left_inds = []
+    right_inds = []
+
+    for i in range(nwindows):
+
+        y_low = h - (i + 1) * window_h
+        y_high = h - i * window_h
+
+        lx_low = left_current - margin
+        lx_high = left_current + margin
+
+        rx_low = right_current - margin
+        rx_high = right_current + margin
+
+        good_left = ((ny >= y_low) & (ny < y_high) &
+                     (nx >= lx_low) & (nx < lx_high)).nonzero()[0]
+
+        good_right = ((ny >= y_low) & (ny < y_high) &
+                      (nx >= rx_low) & (nx < rx_high)).nonzero()[0]
+
+        left_inds.append(good_left)
+        right_inds.append(good_right)
+
+        if len(good_left) > minpix:
+            left_current = int(np.mean(nx[good_left]))
+
+        if len(good_right) > minpix:
+            right_current = int(np.mean(nx[good_right]))
+
+    left_inds = np.concatenate(left_inds) if len(left_inds) > 0 else np.array([])
+    right_inds = np.concatenate(right_inds) if len(right_inds) > 0 else np.array([])
+
+    leftx = nx[left_inds] if len(left_inds) > 0 else np.array([])
+    lefty = ny[left_inds] if len(left_inds) > 0 else np.array([])
+
+    rightx = nx[right_inds] if len(right_inds) > 0 else np.array([])
+    righty = ny[right_inds] if len(right_inds) > 0 else np.array([])
+
+    return leftx, lefty, rightx, righty
+
+
+# =========================
+# Polynomial fitting with stability
+# =========================
+def fit_poly(lx, ly, rx, ry):
+
+    global left_fit, right_fit
+
+    if len(lx) > 30:
+        new_left = np.polyfit(ly, lx, 2)
+        left_fit = new_left if left_fit is None else 0.75 * left_fit + 0.25 * new_left
+
+    if len(rx) > 30:
+        new_right = np.polyfit(ry, rx, 2)
+        right_fit = new_right if right_fit is None else 0.75 * right_fit + 0.25 * new_right
+
+    return left_fit, right_fit
+
+
+# =========================
+# Draw lanes
+# =========================
+def draw_lane(img, left_fit, right_fit,lx=None, ly=None,rx=None, ry=None):
+
+    h = img.shape[0]
+    ploty = np.linspace(0, h - 1, h)
+
+    overlay = np.zeros_like(img)
+
+    # Draw detected lane pixels
+
+    if lx is not None:
+        for x, y in zip(lx, ly):
+            cv2.circle(
+                overlay,
+                (int(x), int(y)),
+                1,
+                (0, 255, 0),
+                -1
+            )
+
+    if rx is not None:
+        for x, y in zip(rx, ry):
+            cv2.circle(
+                overlay,
+                (int(x), int(y)),
+                1,
+                (0, 255, 255),
+                -1
+            )
+
+    if left_fit is not None:
+        lx = left_fit[0]*ploty**2 + left_fit[1]*ploty + left_fit[2]
+        pts = np.array([np.transpose(np.vstack([lx, ploty]))], dtype=np.int32)
+        cv2.polylines(overlay, pts, False, (255, 0, 0), 6)
+
+    if right_fit is not None:
+        rx = right_fit[0]*ploty**2 + right_fit[1]*ploty + right_fit[2]
+        pts = np.array([np.transpose(np.vstack([rx, ploty]))], dtype=np.int32)
+        cv2.polylines(overlay, pts, False, (0, 0, 255), 6)
+
+    return overlay
+
+
+# =========================
+# MAIN
+# =========================
+cap = cv2.VideoCapture(1)
+
+if not cap.isOpened():
+    print("Camera error")
+    exit()
+
+while True:
+
+    ret, frame = cap.read()
+    if not ret:
+        break
+
+    h, w = frame.shape[:2]
+
+    # -------------------------
+    # Lane signal extraction
+    # -------------------------
+    binary = lane_binary(frame)
+
+    # -------------------------
+    # Perspective transform
+    # -------------------------
+    M, Minv = get_matrices(w, h)
+
+    warped = warp(binary, M, w, h)
+
+    # -------------------------
+    # Lane detection
+    # -------------------------
+    lx, ly, rx, ry = find_lane_pixels(warped)
+
+
+    left_fit, right_fit = fit_poly(lx, ly, rx, ry)
+
+    lane_overlay = draw_lane(
+        cv2.cvtColor(warped, cv2.COLOR_GRAY2BGR),
+        left_fit,
+        right_fit,
+        lx, ly,
+        rx, ry
+    )
+
+    # -------------------------
+    # Warp back
+    # -------------------------
+    lane_back = warp(lane_overlay, Minv, w, h)
+
+    lane_back = cv2.resize(lane_back, (w, h))
+
+    if len(lane_back.shape) == 2:
+        lane_back = cv2.cvtColor(lane_back, cv2.COLOR_GRAY2BGR)
+
+    # -------------------------
+    # Final output
+    # -------------------------
+    output = cv2.addWeighted(frame, 1.0, lane_back, 0.6, 0)
+
+    # -------------------------
+    # Lane center (for control later)
+    # -------------------------
+    if left_fit is not None and right_fit is not None:
+
+        y = h
+
+        lx = left_fit[0]*y*y + left_fit[1]*y + left_fit[2]
+        rx = right_fit[0]*y*y + right_fit[1]*y + right_fit[2]
+
+        lane_center = (lx + rx) / 2
+        frame_center = w / 2
+
+        offset = lane_center - frame_center
+
+        cv2.putText(
+            output,
+            f"Offset: {int(offset)} px",
+            (30, 40),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            1,
+            (0, 255, 255),
+            2
+        )
+
+    # -------------------------
+    # Debug views
+    # -------------------------
+    cv2.imshow("Lane Detection", output)
+    cv2.imshow("Binary Lane Signal", binary)
+    cv2.imshow("Warped View", warped)
+    cv2.imshow("Lane Overlay", lane_overlay)
+
+    if cv2.waitKey(1) & 0xFF == ord('q'):
+        break
+
+cap.release()
+cv2.destroyAllWindows()
